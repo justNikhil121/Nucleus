@@ -1,0 +1,169 @@
+name: Daily 6 PM IST FCM Push
+
+on:
+  schedule:
+    # 12:30 UTC = 18:00 IST (6:00 PM IST), daily; Sunday is skipped in IST below
+    - cron: '30 12 * * *'
+  workflow_dispatch:
+    inputs:
+      title:
+        description: 'Optional override notification title'
+        required: false
+        default: ''
+      body:
+        description: 'Optional override notification body'
+        required: false
+        default: ''
+
+jobs:
+  send-fcm-topic-push:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check day in IST (skip Sunday)
+        id: check_day
+        if: github.event_name == 'schedule'
+        run: |
+          IST_DOW=$(TZ='Asia/Kolkata' date +%u)
+          if [ "$IST_DOW" -eq 7 ]; then
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+            echo "Skipping Sunday in IST."
+          else
+            echo "skip=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Setup Node.js
+        if: steps.check_day.outputs.skip != 'true'
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+
+      - name: Install google-auth-library
+        if: steps.check_day.outputs.skip != 'true'
+        run: npm install --no-save google-auth-library
+
+      - name: Send FCM HTTP v1 topic push to nucleus_all
+        if: steps.check_day.outputs.skip != 'true'
+        env:
+          FIREBASE_SERVICE_ACCOUNT: ${{ secrets.FIREBASE_SERVICE_ACCOUNT }}
+          FIRESTORE_DB_ID: ai-studio-android-nucleus-a7e17dc7-c519-46ca-8cae-eaf67be92703
+          OVERRIDE_TITLE: ${{ github.event.inputs.title }}
+          OVERRIDE_BODY: ${{ github.event.inputs.body }}
+        run: |
+          node - <<'EOF'
+          const { GoogleAuth } = require('google-auth-library');
+
+          const FALLBACK_MESSAGES = [
+            "Nucleus Attendance Check-In | It's 6:00 PM — tap to log today's classes and keep your 75% safe-bunk math accurate.",
+            "Quick 5-Second Log | Mark today's Present/Absent in Nucleus before you forget.",
+            "75% Safe-Bunk Radar | Log today's lectures and labs to see your updated attendance margin.",
+          ];
+
+          function extractReminderStrings(docJson) {
+            const fields = docJson && docJson.fields ? docJson.fields : {};
+            const results = [];
+            for (const val of Object.values(fields)) {
+              const arr = val && val.arrayValue && Array.isArray(val.arrayValue.values)
+                ? val.arrayValue.values
+                : [];
+              for (const item of arr) {
+                const s = item && typeof item.stringValue === 'string' ? item.stringValue.trim() : '';
+                if (s.includes('|')) {
+                  results.push(s);
+                }
+              }
+            }
+            return results;
+          }
+
+          async function fetchReminderMessages(projectId, dbId, accessToken) {
+            const dbs = [dbId, '(default)'].filter(Boolean);
+            for (const db of dbs) {
+              const url = `https://firestore.googleapis.com/v1/projects/${projectId}/databases/${db}/documents/appConfig/reminderMessages`;
+              try {
+                const res = await fetch(url, {
+                  headers: { Authorization: `Bearer ${accessToken}` },
+                });
+                if (!res.ok) continue;
+                const docJson = await res.json();
+                const parsed = extractReminderStrings(docJson);
+                if (parsed.length > 0) return parsed;
+              } catch (_) {
+                // Fall back to next DB or built-in list
+              }
+            }
+            return FALLBACK_MESSAGES;
+          }
+
+          async function main() {
+            const rawSa = process.env.FIREBASE_SERVICE_ACCOUNT;
+            if (!rawSa) {
+              throw new Error('FIREBASE_SERVICE_ACCOUNT secret is missing.');
+            }
+            const credentials = JSON.parse(rawSa);
+            const projectId = credentials.project_id;
+            if (!projectId) {
+              throw new Error('project_id missing in FIREBASE_SERVICE_ACCOUNT JSON.');
+            }
+
+            const auth = new GoogleAuth({
+              credentials,
+              scopes: [
+                'https://www.googleapis.com/auth/firebase.messaging',
+                'https://www.googleapis.com/auth/datastore',
+              ],
+            });
+            const client = await auth.getClient();
+            const tokenResponse = await client.getAccessToken();
+            const accessToken = tokenResponse.token;
+            if (!accessToken) {
+              throw new Error('Failed to obtain OAuth2 access token.');
+            }
+
+            let title = (process.env.OVERRIDE_TITLE || '').trim();
+            let body = (process.env.OVERRIDE_BODY || '').trim();
+            if (!title || !body) {
+              const pool = await fetchReminderMessages(projectId, process.env.FIRESTORE_DB_ID, accessToken);
+              const picked = pool[Math.floor(Math.random() * pool.length)];
+              const sepIdx = picked.indexOf('|');
+              const parsedTitle = sepIdx >= 0 ? picked.slice(0, sepIdx).trim() : 'Nucleus Attendance Check-In';
+              const parsedBody = sepIdx >= 0 ? picked.slice(sepIdx + 1).trim() : picked;
+              if (!title) title = parsedTitle;
+              if (!body) body = parsedBody;
+            }
+
+            const endpoint = `https://fcm.googleapis.com/v1/projects/${projectId}/messages:send`;
+            const payload = {
+              message: {
+                topic: 'nucleus_all',
+                notification: { title, body },
+                android: {
+                  priority: 'HIGH',
+                  notification: {
+                    channel_id: 'nucleus_reminders',
+                    sound: 'default',
+                  },
+                },
+              },
+            };
+
+            const res = await fetch(endpoint, {
+              method: 'POST',
+              headers: {
+                Authorization: `Bearer ${accessToken}`,
+                'Content-Type': 'application/json',
+              },
+              body: JSON.stringify(payload),
+            });
+
+            const text = await res.text();
+            if (!res.ok) {
+              throw new Error(`FCM HTTP v1 error (${res.status}): ${text}`);
+            }
+            console.log('FCM push sent successfully:', text);
+          }
+
+          main().catch((err) => {
+            console.error(err);
+            process.exit(1);
+          });
+          EOF
